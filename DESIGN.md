@@ -30,6 +30,7 @@ from this file. If you need a value that is not here, add it here first, in the 
 | `--line` (`--rule`) | rgba(14,27,20,.12) | rgba(237,243,236,.14) | hairlines |
 | `--rule-strong` | rgba(14,27,20,.28) | rgba(237,243,236,.28) | input and ghost-button borders |
 | `--clay` / `--live` | #D3511A | #F08250 | status only: live, error, destructive. Not decoration |
+| `--clay-text` / `--live-text` | #A83F17 | #F08250 | clay for SMALL text (labels, errors, chips): 5.77:1 on paper, 6.20:1 on white (WCAG AA). Brand #D3511A is 3.94:1, so it is for large elements only (borders, dots, rings, fills) |
 
 Theme switching: `data-theme` on `<html>` plus a `prefers-color-scheme` fallback guarded by
 `:root:not([data-theme="light"])`; persisted in `localStorage.pc_theme`.
