@@ -63,6 +63,49 @@
     return 'Round ' + (index + 1);
   }
 
+  // TournamentBracket.doubleEliminationRoundName (iPhone app). Each DE side
+  // names its own rounds; the SE names above would call the losers' last round
+  // and the grand final both "Final". index is the column (0-based), as in the app.
+  function deRoundTitle(side, index, total) {
+    var round = index + 1;
+    if (side === 'grand_final') return 'Grand Final';
+    if (side === 'reset_final') return 'Grand Final \u2014 Reset';
+    if (side === 'winners') {
+      if (round === total) return 'Winners Final';
+      if (round === total - 1) return 'Winners Semifinals';
+      return 'Winners Round ' + round;
+    }
+    if (side === 'losers') return round === total ? 'Losers Final' : 'Losers Round ' + round;
+    return 'Round ' + round;
+  }
+
+  // Rail chip / card prefix, as in the app: W1, L1, ... (DoubleEliminationCanvasView)
+  // and GF / GF2 (DoubleEliminationBracketScreen.condensedLabel).
+  function deRoundShort(side, index) {
+    if (side === 'grand_final') return 'GF';
+    if (side === 'reset_final') return 'GF2';
+    return (side === 'losers' ? 'L' : side === 'winners' ? 'W' : 'R') + (index + 1);
+  }
+
+  // Human round name for one match of a single-elimination snapshot (live
+  // page match cards). The API numbers rounds either way round (the app's
+  // brackets use round=1 for the Final), so "Round 1" on a card could mean
+  // the Final. Named only when the bracket is complete (counts halve down to
+  // one match); otherwise null and the caller keeps its own label.
+  function roundTitleFor(snap, m) {
+    if (!isElimination(snap) || !m || m.round == null || (m.bracket_side && m.bracket_side !== 'winners')) return null;
+    var main = (snap.matches || []).filter(function (x) { return !x.bracket_side || x.bracket_side === 'winners'; });
+    var rounds = orderRounds(main);
+    if (!rounds.length || rounds[rounds.length - 1].length !== 1) return null;
+    for (var i = 1; i < rounds.length; i++) {
+      if (rounds[i - 1].length !== 2 * rounds[i].length) return null;
+    }
+    for (var j = 0; j < rounds.length; j++) {
+      if (rounds[j].length && rounds[j][0].round === m.round) return roundTitle(j, rounds.length, rounds[j].length);
+    }
+    return null;
+  }
+
   // BracketTheme.condensedRoundLabel
   function condense(name) {
     var lower = name.toLowerCase();
@@ -473,14 +516,20 @@
           var key = m.bracket_side || 'winners';
           (sides[key] = sides[key] || []).push(m);
         });
-        var order = ['winners', 'losers', 'finals'].filter(function (k) { return sides[k]; });
+        var order = ['winners', 'losers', 'grand_final', 'reset_final', 'finals'].filter(function (k) { return sides[k]; });
         Object.keys(sides).forEach(function (k) { if (order.indexOf(k) === -1) order.push(k); });
-        var titles = { winners: 'Winners Bracket', losers: 'Losers Bracket', finals: 'Finals' };
+        // grand_final / reset_final are the schema's bracket_side values (s38); same names as the iPhone app.
+        var titles = { winners: 'Winners Bracket', losers: 'Losers Bracket', grand_final: 'Grand Final', reset_final: 'Grand Final \u2014 Reset', finals: 'Finals' };
         container.innerHTML = order.map(function (k) {
           return '<h3 class="bv-side-title">' + (titles[k] || k) + '</h3><div class="bc-stack" data-side="' + k + '"></div>';
         }).join('');
         order.forEach(function (k) {
-          renderCanvas(container.querySelector('.bc-stack[data-side="' + k + '"]'), snap, ctx, sides[k]);
+          var rounds = orderRounds(sides[k]);
+          renderCanvas(container.querySelector('.bc-stack[data-side="' + k + '"]'), snap, ctx, sides[k], {
+            rounds: rounds,
+            titles: rounds.map(function (_, i) { return deRoundTitle(k, i, rounds.length); }),
+            condensed: rounds.map(function (_, i) { return deRoundShort(k, i); }),
+          });
         });
       } else {
         renderCanvas(container, snap, ctx, snap.matches);
@@ -614,5 +663,5 @@
     });
   }
 
-  window.PCBracket = { render: render, isElimination: isElimination, isRoundRobin: isRoundRobin, supports: supports };
+  window.PCBracket = { render: render, isElimination: isElimination, isRoundRobin: isRoundRobin, supports: supports, roundTitleFor: roundTitleFor };
 })();
