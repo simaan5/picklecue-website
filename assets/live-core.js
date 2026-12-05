@@ -32,7 +32,7 @@
   }
 
   async function recordScoreEvent(opts) {
-    var r = await client.rpc('record_score_event', {
+    var args = {
       p_scope: opts.scope,               // 'tournament' | 'league'
       p_match_id: opts.matchId,
       p_event_type: opts.eventType,      // point_added | point_removed | game_completed | match_started | match_completed | score_corrected
@@ -41,9 +41,47 @@
       p_game: opts.game ?? null,
       p_note: opts.note ?? null,
       p_source: 'web',
-    });
-    if (r.error) throw r.error;
+    };
+    // Idempotency key (score_events unique (match_id, client_event_id),
+    // migration 20260901120000). A retry with the same key is a server replay,
+    // never a second point.
+    if (opts.clientEventId) args.p_client_event_id = opts.clientEventId;
+    // A half-open mobile connection can hang a request for minutes; give up
+    // after timeoutMs so the caller's retry (same key) can take over. The
+    // abort surfaces as status 0, which isTransientError treats as retryable.
+    var call = function () {
+      var q = client.rpc('record_score_event', args);
+      if (opts.timeoutMs && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+        q = q.abortSignal(AbortSignal.timeout(opts.timeoutMs));
+      }
+      return q;
+    };
+    // Invariant: record_score_event accepts p_client_event_id (migration
+    // 20260901120000). Never strip it on a retry — a PGRST202 on the first
+    // attempt could still mean the write landed, and a retry without the
+    // idempotency key would double-count.
+    var r = await call();
+    if (r.error) { r.error.status = r.status; throw r.error; }
     return r.data;
+  }
+
+  /** True when a failed write is worth retrying (network down, timeout, 5xx,
+   *  rate limit) rather than a server refusal (auth, validation, completed). */
+  function isTransientError(e) {
+    if (!e) return false;
+    var st = e.status;
+    if (st === 408 || st === 429 || (st >= 500 && st < 600)) return true;
+    if (e.code) return false;            // Postgres / PostgREST refusal
+    return st === 0 || st === undefined || /fetch|network|timeout|offline|load failed/i.test(String(e.message || ''));
+  }
+
+  /** True when a write failed because the session is missing or expired
+   *  (keep the change and resend after sign-in instead of dropping it). */
+  function isAuthError(e) {
+    if (!e) return false;
+    // 401 = no/expired JWT (PostgREST also answers an anon 42501 with 401).
+    // 403 is NOT here: that is a signed-in user the server refused.
+    return e.status === 401 || /^PGRST30/.test(String(e.code || '')) || e.code === '28000';
   }
 
   async function undoLastScoreEvent(scope, matchId) {
@@ -58,36 +96,137 @@
    * Subscribe to the live ping channel for an event.
    * kind: 't' | 'l'; isPublic decides public vs private broadcast channel.
    * onPing fires debounced; onState receives 'live' | 'connecting' | 'offline'.
+   *
+   * onScore (optional, instant-sync Option 1): the database now broadcasts each
+   * saved score as event 'score' = { match_id, seq, event_type, game_number,
+   * live: {score1, score2, game, event_type, at} | null, at } (migration
+   * 20261113210000_live_score_broadcast.sql). `live` is the match's full current
+   * score (undo-aware), so a page can paint it with NO refetch. Versions are
+   * applied per match: an older or repeated seq is dropped (the newer score
+   * always wins); a skipped seq is painted and then healed with one snapshot
+   * refetch (onPing). Lifecycle events (start/complete/discard/game end) also
+   * refetch, since they change more than the score. When onScore is given and
+   * a 'score' message has arrived, the legacy 'change' ping for score_events is
+   * ignored (the 'score' message replaces it); before that (migration not yet
+   * applied) pings keep refetching. Pings for match/standings rows always
+   * refetch. Without onScore, 'score' messages are ignored (pings cover them).
+   * Reconnect (SUBSCRIBED), tab wake and the 60 s poll still refetch.
    * Returns an unsubscribe function.
    */
-  function subscribeLive(kind, id, isPublic, onPing, onState) {
+  function subscribeLive(kind, id, isPublic, onPing, onState, onScore) {
     var topic = 'live:' + kind + ':' + id;
     var debounceTimer = null;
     var pollTimer = null;
     var channel = null;
     var stopped = false;
 
+    // Leading-edge + trailing coalesce. An idle→first ping fires onPing
+    // immediately so a score change the user is watching doesn't eat a
+    // 250 ms floor before the refetch starts. Pings arriving inside a
+    // 250 ms window coalesce: one idle→burst sequence produces at most
+    // 1 leading + 1 trailing refetch (2 total), so the backend stays
+    // safe even if the app sends point-added, game-completed, match-
+    // started in quick succession.
+    //
+    // nowMs(): prefer monotonic performance.now() so an NTP step or a
+    // system-clock change can never make `since` negative and defer the
+    // trailing timer by minutes. Date.now() as fallback for old envs.
+    var COALESCE_MS = 250;
+    var nowMs = (typeof performance !== 'undefined' && performance.now)
+      ? function () { return performance.now(); }
+      : function () { return Date.now(); };
+    var lastRun = -Infinity;
     function ping() {
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(onPing, 250);
+      var now = nowMs();
+      var since = now - lastRun;
+      if (since >= COALESCE_MS) {
+        lastRun = now;
+        onPing();
+      } else if (!debounceTimer) {
+        debounceTimer = setTimeout(function () {
+          debounceTimer = null;
+          if (stopped) return;
+          lastRun = nowMs();
+          onPing();
+        }, COALESCE_MS - since);
+      }
     }
 
-    function connect() {
+    // ---- instant scores (Option 1) ----
+    var lastSeq = {}; // match_id -> highest seq applied
+    var REFETCH_TYPES = { match_started: 1, match_resumed: 1, match_completed: 1, match_discarded: 1, game_completed: 1 };
+
+    // Only trust 'score' to replace the score_events ping once one has
+    // actually arrived: until the migration is applied (or after a rollback)
+    // the server sends pings only, and they must keep refetching.
+    var sawScore = false;
+
+    function onChange(msg) {
+      var p = msg && msg.payload;
+      if (onScore && sawScore && p && p.table === 'score_events') return; // covered by 'score'
+      ping();
+    }
+
+    function onScoreMessage(msg) {
       if (stopped) return;
-      if (channel) client.removeChannel(channel);
-      channel = client
-        .channel(topic, { config: { broadcast: { self: true }, private: !isPublic } })
-        .on('broadcast', { event: 'change' }, ping)
-        .subscribe(function (status) {
-          if (stopped) return;
+      // Pages without onScore already refetch on the matching 'change' ping;
+      // reacting here too would double their snapshot load.
+      if (!onScore) return;
+      sawScore = true;
+      var p = msg && msg.payload;
+      if (!p || !p.match_id) { ping(); return; }
+      var seq = typeof p.seq === 'number' ? p.seq : null;
+      var prev = lastSeq[p.match_id];
+      if (seq != null && prev != null && seq <= prev) return; // stale or duplicate
+      var gap = seq != null && prev != null && seq > prev + 1;
+      if (seq != null) lastSeq[p.match_id] = seq;
+      var painted = false;
+      try { painted = onScore(p) !== false; } catch (e) { painted = false; }
+      if (!painted || gap || seq == null || REFETCH_TYPES[p.event_type]) ping();
+    }
+
+    // Reconnect fallback. Only the CURRENT channel may schedule it, and only
+    // one retry is pending at a time. Before this guard, removing the old
+    // channel fired CLOSED on it, that CLOSED scheduled another connect(), and
+    // so on: one channel error became a leave/join + snapshot refetch +
+    // "Reconnecting\u2026" flash every 4 s, forever. realtime-js also rejoins
+    // by itself after an error; when that works first (SUBSCRIBED), the pending
+    // fallback is cancelled. The old channel is fully torn down before the new
+    // one is made, because client.channel(topic) hands back any channel that
+    // is still registered under the same topic.
+    var retryTimer = null;
+    function scheduleRetry() {
+      if (!retryTimer && !stopped) retryTimer = setTimeout(connect, 4000);
+    }
+    function connect() {
+      retryTimer = null;
+      if (stopped) return;
+      var old = channel;
+      channel = null;
+      var removed = old
+        ? client.removeChannel(old).catch(function () {}).then(function () {
+            try { if (client.getChannels().indexOf(old) !== -1) old.teardown(); } catch (_) {}
+          })
+        : Promise.resolve();
+      removed.then(function () {
+        if (stopped || channel) return;
+        var ch = client
+          .channel(topic, { config: { broadcast: { self: true }, private: !isPublic } })
+          .on('broadcast', { event: 'change' }, onChange)
+          .on('broadcast', { event: 'score' }, onScoreMessage);
+        channel = ch;
+        ch.subscribe(function (status) {
+          if (stopped || ch !== channel) return; // a replaced channel: ignore
           if (status === 'SUBSCRIBED') {
+            clearTimeout(retryTimer); retryTimer = null;
             onState && onState('live');
             ping(); // catch anything missed while connecting
           } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
             onState && onState('connecting');
-            setTimeout(connect, 4000);
+            scheduleRetry();
           }
         });
+      });
     }
     connect();
 
@@ -99,6 +238,7 @@
     return function unsubscribe() {
       stopped = true;
       clearTimeout(debounceTimer);
+      clearTimeout(retryTimer);
       clearInterval(pollTimer);
       document.removeEventListener('visibilitychange', onVisible);
       if (channel) client.removeChannel(channel);
@@ -222,11 +362,22 @@
       .replace(/"/g, '&quot;');
   }
 
-  function fmtDate(iso) {
+  // A date-only string ("2026-11-14", e.g. start_date) is a calendar day, not an
+  // instant. new Date('2026-11-14') parses it as UTC midnight, which is the
+  // evening of Nov 13 in every US time zone, so the chip showed a day early.
+  // Build date-only values as a local date; full timestamps parse as before.
+  function parseDate(iso) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso == null ? '' : iso).trim());
+    return m ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date(iso);
+  }
+
+  function fmtDate(iso, opts) {
     if (!iso) return '';
     try {
-      return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-    } catch (_) { return iso; }
+      var d = parseDate(iso);
+      if (isNaN(d.getTime())) return String(iso);
+      return d.toLocaleDateString(undefined, opts || { month: 'short', day: 'numeric', year: 'numeric' });
+    } catch (_) { return String(iso); }
   }
 
   function statusLabel(s) {
@@ -249,29 +400,36 @@
     return parts.slice(0, 2).map(function (w) { return w[0]; }).join('').toUpperCase();
   }
 
-  function avatarBubble(member, size) {
+  // In a stack, each later bubble overlaps the one before it. A fixed -8px
+  // overlap (live.css) covered the second initial on small bubbles ("MR" read
+  // as "M" at 18-24px). The overlap and the initials' font now scale with the
+  // bubble, so two mono initials always clear the next bubble's edge.
+  function stackOverlap(size) { return Math.max(3, Math.round(size * 0.2)); }
+
+  function avatarBubble(member, size, overlap) {
     size = size || 24;
-    var style = 'width:' + size + 'px;height:' + size + 'px;';
+    var ml = overlap ? 'margin-left:-' + overlap + 'px;' : '';
+    var style = 'width:' + size + 'px;height:' + size + 'px;' + ml;
     var name = esc(member && member.name || '');
+    var fallback = 'onerror="this.outerHTML=window.PCLive.initialsBubble(\'' + esc(initialsFor(member && member.name)) + '\',' + size + ',' + (overlap || 0) + ')">';
     if (member && member.avatar_id) {
       return '<img class="pc-avatar" style="' + style + '" src="assets/avatars/' +
-        encodeURIComponent(member.avatar_id) + '.png" alt="' + name + '" loading="lazy" ' +
-        'onerror="this.outerHTML=window.PCLive.initialsBubble(\'' + esc(initialsFor(member.name)) + '\',' + size + ')">';
+        encodeURIComponent(member.avatar_id) + '.png" alt="' + name + '" loading="lazy" ' + fallback;
     }
     if (member && member.avatar_url) {
-      return '<img class="pc-avatar" style="' + style + '" src="' + esc(member.avatar_url) + '" alt="' + name + '" loading="lazy" ' +
-        'onerror="this.outerHTML=window.PCLive.initialsBubble(\'' + esc(initialsFor(member.name)) + '\',' + size + ')">';
+      return '<img class="pc-avatar" style="' + style + '" src="' + esc(member.avatar_url) + '" alt="' + name + '" loading="lazy" ' + fallback;
     }
     if (member && member.avatar_emoji) {
       return '<span class="pc-avatar pc-avatar-emoji" style="' + style + 'font-size:' + Math.round(size * 0.55) + 'px" aria-hidden="true">' +
         esc(member.avatar_emoji) + '</span>';
     }
-    return initialsBubble(initialsFor(member && member.name), size);
+    return initialsBubble(initialsFor(member && member.name), size, overlap);
   }
 
-  function initialsBubble(initials, size) {
+  function initialsBubble(initials, size, overlap) {
     return '<span class="pc-avatar pc-avatar-initials" style="width:' + size + 'px;height:' + size +
-      'px;font-size:' + Math.max(9, Math.round(size * 0.38)) + 'px" aria-hidden="true">' + esc(initials || '?') + '</span>';
+      'px;font-size:' + Math.max(8, Math.round(size * 0.34)) + 'px;letter-spacing:0;' +
+      (overlap ? 'margin-left:-' + overlap + 'px;' : '') + '" aria-hidden="true">' + esc(initials || '?') + '</span>';
   }
 
   /** Stacked avatars for a participant/team (members array from snapshot). */
@@ -279,7 +437,7 @@
     size = size || 24;
     var list = (members && members.length) ? members.slice(0, 2) : [null];
     return '<span class="pc-avatar-stack">' +
-      list.map(function (m) { return avatarBubble(m, size); }).join('') + '</span>';
+      list.map(function (m, i) { return avatarBubble(m, size, i ? stackOverlap(size) : 0); }).join('') + '</span>';
   }
 
   window.PCLive = {
@@ -291,6 +449,8 @@
     tournamentSnapshot: tournamentSnapshot,
     leagueSnapshot: leagueSnapshot,
     recordScoreEvent: recordScoreEvent,
+    isTransientError: isTransientError,
+    isAuthError: isAuthError,
     undoLastScoreEvent: undoLastScoreEvent,
     subscribeLive: subscribeLive,
     currentUser: currentUser,
@@ -302,6 +462,7 @@
     isPro: isPro,
     esc: esc,
     fmtDate: fmtDate,
+    parseDate: parseDate,
     statusLabel: statusLabel,
   };
 })();
