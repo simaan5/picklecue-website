@@ -70,6 +70,8 @@ async function scenario(name, { withOnScore = true, onScoreResult = true, steps 
   const painted = [];
   const onScore = withOnScore ? (p) => { painted.push(p.live ? p.live.score1 + '-' + p.live.score2 : 'null'); return onScoreResult; } : undefined;
   const unsub = PC.subscribeLive('t', 'id-' + name, true, () => refetches++, () => {}, onScore);
+  // connect() builds the channel after the old one is torn down (#68), i.e. a microtask later.
+  await sleep(10);
   // No SUBSCRIBED callback here: we test message handling, not the catch-up ping.
   for (const step of steps) {
     handlers[step.event](step);
