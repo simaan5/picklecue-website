@@ -26,7 +26,7 @@ import search_index
 import shell as S
 from gate import PUBLISHABLE_SOURCES
 
-SITE = Path("/Volumes/Mini Drive 2/Xcode Projects/picklecue-website")
+SITE = Path(__file__).resolve().parents[2]
 ROOT = SITE / "courts"
 
 # Labels that are not cities. Publishing "Pickleball courts in Travis County"
@@ -144,9 +144,14 @@ def main():
         state_cards.append((STATES[st], len(srows), ncities))
 
     # /courts/us is the same directory. _redirects 301s it to /courts/.
+    top_cities = [
+        (ct, STATES[st], len(crows))
+        for (st, ct), crows in sorted(eligible.items(), key=lambda kv: -len(kv[1]))[:12]
+    ]
     written.append(P.build_index(state_cards, sum(c[1] for c in state_cards),
                                  len(eligible), ROOT / "index.html",
-                                 indexable=a.index, us=False))
+                                 indexable=a.index, us=False,
+                                 top_cities=top_cities))
 
     published_total = sum(c[1] for c in state_cards)
     p_meth = P.build_methodology_to(len(rows), published_total, len(eligible),
@@ -185,6 +190,10 @@ def main():
             txt = txt.replace("</urlset>", f"  {block}\n</urlset>")
         sm.write_text(txt, encoding="utf-8")
         print(f"  sitemap: {len(urls)} court URLs written")
+        import sys as _sys
+        _sys.path.insert(0, str(SITE / "tools"))
+        from update_sitemap_lastmod import write_lastmods
+        write_lastmods(SITE)
 
     total_kb = sum(p.stat().st_size for p in written) // 1024
     print(f"  wrote {len(written)} pages, {total_kb:,} KB total")

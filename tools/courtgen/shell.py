@@ -87,7 +87,8 @@ def head(title, desc, canonical, extra_ld=None, indexable=False, search=False):
     EEA = "['AT','BE','BG','HR','CY','CZ','DK','EE','FI','FR','DE','GR','HU','IE','IT','LV','LT','LU','MT','NL','PL','PT','RO','SK','SI','ES','SE','IS','LI','NO','GB','CH']"
     search_js = ('<script defer src="/assets/courtsearch.js?v=20261001a"></script>'
                  if search else "")
-    robots = "" if indexable else '<meta name="robots" content="noindex">'
+    robots = ('<meta name="robots" content="index, follow, max-image-preview:large">'
+              if indexable else '<meta name="robots" content="noindex">')
     blocks = []
     if extra_ld:
         blocks = extra_ld if isinstance(extra_ld, list) else [extra_ld]
