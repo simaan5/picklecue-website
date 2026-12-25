@@ -105,7 +105,13 @@ def places_from(html, state_slug, city_slug, locality):
 
 def apply_city(html, state_slug, city_slug):
     h1 = H1_RE.search(html)
-    locality = h1.group(1).split(",")[0].strip() if h1 else city_slug
+    locality = city_slug
+    if h1:
+        text = h1.group(1).strip()
+        prefix = "Pickleball courts in "
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+        locality = text.split(",")[0].strip() or city_slug
     built = places_from(html, state_slug, city_slug, locality)
     places, base, region = built if built else ([], f"/courts/us/{state_slug}/{city_slug}", ABBR[state_slug])
     section = facts_section(state_slug, city_slug)
